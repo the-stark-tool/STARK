@@ -10,6 +10,8 @@ import sys
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from simulation_metrics import counted_crash_avoidances
+
 
 NOMINAL_COLOR = "#2E7D32"
 ATTACKED_COLOR = "#C62828"
@@ -42,8 +44,12 @@ def load_runs(nominal_path: str, attacked_path: str) -> pd.DataFrame:
     nominal = pd.read_csv(nominal_path)
     if not os.path.exists(attacked_path):
         print(f"Note: {attacked_path} was not found. Only nominal data will be shown.")
-        return nominal
-    return pd.concat([nominal, pd.read_csv(attacked_path)], ignore_index=True)
+        data = nominal
+    else:
+        data = pd.concat([nominal, pd.read_csv(attacked_path)], ignore_index=True)
+    data["crash_avoidance_count"] = counted_crash_avoidances(data)
+    data["crash_avoidance"] = (data["crash_avoidance_count"] > 0.5).astype(float)
+    return data
 
 
 def condition_style(condition: str) -> tuple[str, str]:
@@ -138,6 +144,14 @@ if __name__ == "__main__":
         "Overtake completion over time",
         os.path.join(output_directory, "overtake_completion.png"),
     )
+    if "crash_avoidance" in data:
+        plot_probability(
+            data,
+            "crash_avoidance",
+            "Crash avoidance probability",
+            "Emergency lane use over time",
+            os.path.join(output_directory, "crash_avoidance_probability.png"),
+        )
     plot_distribution(
         data,
         "ego_speed",

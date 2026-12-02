@@ -3,7 +3,7 @@
 The road view is fixed. It does not follow the ego car.
 
 Usage:
-    python animate_simulation.py [csv_path] [--run ID | --first-crash]
+    python animate_simulation.py [csv_path] [--run ID | --first-crash | --first-avoidance]
 """
 
 import argparse
@@ -20,9 +20,11 @@ ROAD_START = 0.0
 ROAD_END = 4000.0
 ROAD_WIDTH = 100
 TOTAL_DURATION = 15.0
-LEFT_LANE_FRAME_LINE = 5
+EMERGENCY_LANE_FRAME_LINE = 6
+LEFT_LANE_FRAME_LINE = 8
+RIGHT_LANE_FRAME_LINE = 10
 OBJECT_SPOOFED = 3
-SENSOR_RANGE = 450.0
+SENSOR_RANGE = 800.0
 LEFT_LANE_Y = 6.0
 
 CLEAR_SCREEN = "\033[2J"
@@ -49,6 +51,7 @@ MODE_NAMES = {
     3: "MOVE RIGHT",
     4: "ABORT",
     5: "CRUISE",
+    6: "CRASH AVOIDANCE",
 }
 
 
@@ -66,44 +69,80 @@ def add_replay_arguments(parser: argparse.ArgumentParser) -> None:
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--run", type=int, help="Select a saved run by its zero-based ID.")
     selection.add_argument("--first-crash", action="store_true", help="Replay the first run with a crash.")
+    selection.add_argument(
+        "--first-avoidance", action="store_true",
+        help="Replay the first run with crash avoidance initiated before any collision.",
+    )
 
 
-def select_batch_run(reader: csv.DictReader, run: int | None, first_crash: bool) -> list[dict]:
+def has_crash_avoidance(rows: list[dict]) -> bool:
+    """Find an emergency start, ignoring starts after a previous collision."""
+    prior_crash = False
+    previous_count = 0.0
+    previous_active = False
+    for row in rows:
+        active = float(row.get("controller_mode", 0)) == 6.0
+        recorded = row.get("crash_avoidance_count")
+        if recorded not in (None, ""):
+            count = float(recorded)
+            started = count > previous_count
+            previous_count = count
+        else:
+            started = active and not previous_active
+        # Controller decisions precede motion, so a same-tick collision is valid.
+        if started and not prior_crash:
+            return True
+        previous_active = active
+        prior_crash = prior_crash or float(row["crash"]) > 0.5
+    return False
+
+
+def select_batch_run(
+    reader: csv.DictReader, run: int | None, first_crash: bool,
+    first_avoidance: bool = False,
+) -> list[dict]:
     """Select one trajectory from a batch ordered by run and step."""
-    if run is None and not first_crash:
-        raise ValueError("For a batch CSV, choose --run ID or --first-crash.")
+    if run is None and not (first_crash or first_avoidance):
+        raise ValueError("For a batch CSV, choose --run ID, --first-crash or --first-avoidance.")
 
     for run_id, frames in groupby(reader, key=itemgetter("run")):
-        if first_crash:
+        if first_crash or first_avoidance:
             rows = list(frames)
-            if any(float(row["crash"]) > 0.5 for row in rows):
+            if first_crash and any(float(row["crash"]) > 0.5 for row in rows):
+                return rows
+            if first_avoidance and has_crash_avoidance(rows):
                 return rows
         elif int(run_id) == run:
             return list(frames)
 
     if first_crash:
         raise ValueError("No crashed run was found in the batch.")
+    if first_avoidance:
+        raise ValueError("No run with crash avoidance initiated before a collision was found in the batch.")
     raise ValueError(f"Run {run} was not found in the batch.")
 
 
-def load_data(path: str, *, run: int | None = None, first_crash: bool = False) -> list[dict]:
+def load_data(
+    path: str, *, run: int | None = None, first_crash: bool = False,
+    first_avoidance: bool = False,
+) -> list[dict]:
     """Read the preview or one saved trajectory from a batch CSV."""
-    if run is not None and (run < 0 or first_crash):
-        raise ValueError("Choose a nonnegative run ID or --first-crash.")
+    if sum((run is not None, first_crash, first_avoidance)) > 1 or (run is not None and run < 0):
+        raise ValueError("Choose a nonnegative run ID, --first-crash or --first-avoidance.")
 
     rows = []
     with open(path, newline="", encoding="utf-8") as source:
         reader = csv.DictReader(source)
         if "run" in (reader.fieldnames or ()):
-            raw_rows = select_batch_run(reader, run, first_crash)
-        elif run is not None or first_crash:
-            raise ValueError("--run and --first-crash require a batch CSV with a run column.")
+            raw_rows = select_batch_run(reader, run, first_crash, first_avoidance)
+        elif run is not None or first_crash or first_avoidance:
+            raise ValueError("Replay selection requires a batch CSV with a run column.")
         else:
             raw_rows = reader
 
         for raw in raw_rows:
             row = {key: float(value) for key, value in raw.items()
-                   if key not in ("attack", "condition", "run")}
+                   if key not in ("attack", "condition", "run", "controller_mode_name")}
             if "run" in raw:
                 row["run"] = int(raw["run"])
             attack = raw.get("attack", raw.get("condition", "none")).split("_", 1)[0].upper()
@@ -192,6 +231,7 @@ def render_frame(
         column = int((world_x - view_left) / view_range * (ROAD_WIDTH - 1))
         return max(0, min(ROAD_WIDTH - 1, column))
 
+    emergency_lane = [" "] * ROAD_WIDTH
     left_lane = [" "] * ROAD_WIDTH
     right_lane = [" "] * ROAD_WIDTH
 
@@ -227,7 +267,12 @@ def render_frame(
     put_car(right_lane, row["lead_x"], "L")
 
     ego_y = row["ego_y"]
-    if ego_y >= 5.0:
+    if ego_y >= 9.0:
+        put_car(emergency_lane, row["ego_x"], "E")
+    elif ego_y > 7.0:
+        put_car(emergency_lane, row["ego_x"], "E")
+        put_car(left_lane, row["ego_x"], "E")
+    elif ego_y >= 5.0:
         put_car(left_lane, row["ego_x"], "E")
     elif ego_y <= 3.0:
         put_car(right_lane, row["ego_x"], "E")
@@ -249,6 +294,9 @@ def render_frame(
     if crashed:
         status_plain = "CRASH"
         status_colored = f"{BOLD}{RED}CRASH{RESET}"
+    elif row["controller_mode"] == 6.0:
+        status_plain = "CRASH AVOIDANCE"
+        status_colored = f"{BOLD}{YELLOW}CRASH AVOIDANCE{RESET}"
     elif completed:
         status_plain = "OVERTAKE COMPLETE"
         status_colored = f"{GREEN}OVERTAKE COMPLETE{RESET}"
@@ -299,7 +347,10 @@ def render_frame(
             f"Fixed world view: {view_left:.0f} to {view_right:.0f}   "
             "E=ego  L=lead  <=real oncoming  S=spoofed  R=removed from LiDAR"
         ),
+        _padded_line("Lanes, top to bottom: EMERGENCY / ONCOMING / EGO AND LEAD"),
         "| " + edge + " |",
+        "| " + "".join(emergency_lane) + " |",
+        "| " + "-" * ROAD_WIDTH + " |",
         "| " + left_lane_colored + " |",
         "| " + divider + " |",
         "| " + "".join(right_lane) + " |",
@@ -313,9 +364,15 @@ def render_frame(
         _padded_line(f"Lead: x={row['lead_x']:7.1f}  speed={row['lead_speed']:5.1f}  Controller: {mode}"),
         _padded_line(
             f"Oncoming TTC={row['oncoming_ttc']:6.2f}  RSS gap={row['rss_gap']:6.1f}  "
-            f"Abort count={int(round(row['abort_count']))}"
+            f"Abort count={int(round(row['abort_count']))}  "
+            f"Crash avoidance={int(round(row.get('crash_avoidance_count', 0)))}"
         ),
         _padded_line(lidar_plain),
+        _padded_line(
+            f"Calculated clearance: abort={row['required_abort_distance']:.1f}  "
+            f"finish pass={row.get('required_pass_distance', float('nan')):.1f} units"
+            if "required_abort_distance" in row else "Calculated abort clearance: not logged in this export"
+        ),
         _padded_line(
             f"Attack: {attack_plain}  bearing={row['attacker_bearing_degrees']:5.1f} deg  "
             f"probability={row['attack_success_probability']:.3f}",
@@ -355,7 +412,10 @@ if __name__ == "__main__":
     add_replay_arguments(parser)
     args = parser.parse_args()
     try:
-        simulation_rows = load_data(args.csv_path, run=args.run, first_crash=args.first_crash)
+        simulation_rows = load_data(
+            args.csv_path, run=args.run, first_crash=args.first_crash,
+            first_avoidance=args.first_avoidance,
+        )
     except (OSError, ValueError) as error:
         parser.error(str(error))
     run_id = simulation_rows[0].get("run")

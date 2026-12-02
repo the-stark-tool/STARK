@@ -3,7 +3,7 @@
 The video uses the same fixed road view as the terminal animation.
 
 Usage:
-    python render_mp4.py [csv_path] [output_path] [--run ID | --first-crash]
+    python render_mp4.py [csv_path] [output_path] [--run ID | --first-crash | --first-avoidance]
 """
 
 import argparse
@@ -61,6 +61,8 @@ def strip_ansi(text: str) -> str:
 
 def color_for_line(line: str) -> tuple[int, int, int]:
     """Select a color for an important status line."""
+    if "CRASH AVOIDANCE" in line:
+        return SPOOF_COLOR
     if "Attack: SPOOF" in line:
         return SPOOF_COLOR
     if "Attack: REMOVAL" in line:
@@ -105,10 +107,11 @@ def render_image(row: dict, total_steps: int, view_left: float, view_right: floa
 
 
 def build_mp4(
-    csv_path: str, output_path: str, *, run: int | None = None, first_crash: bool = False
+    csv_path: str, output_path: str, *, run: int | None = None, first_crash: bool = False,
+    first_avoidance: bool = False,
 ) -> None:
     """Write all simulation frames to an MP4 file."""
-    rows = load_data(csv_path, run=run, first_crash=first_crash)
+    rows = load_data(csv_path, run=run, first_crash=first_crash, first_avoidance=first_avoidance)
     total_steps = len(rows)
     view_left, view_right = compute_viewport(rows)
     frames_per_second = total_steps / TOTAL_DURATION
@@ -151,7 +154,10 @@ if __name__ == "__main__":
     add_replay_arguments(parser)
     args = parser.parse_args()
     try:
-        build_mp4(args.csv_path, args.output_path, run=args.run, first_crash=args.first_crash)
+        build_mp4(
+            args.csv_path, args.output_path, run=args.run, first_crash=args.first_crash,
+            first_avoidance=args.first_avoidance,
+        )
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

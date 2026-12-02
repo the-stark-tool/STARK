@@ -68,10 +68,11 @@ public final class CapSelSimulation {
         private final boolean explicitSeed;
         private final boolean randomSeed;
         private final Double spoofDistance;
+        private final double[] spoofDistances;
 
         private RunRequest(AttackType attackType, double attackerBearing, boolean sweep,
                 boolean quick, long baseSeed, boolean explicitSeed, boolean randomSeed,
-                Double spoofDistance) {
+                Double spoofDistance, double[] spoofDistances) {
             this.attackType = attackType;
             this.attackerBearing = attackerBearing;
             this.sweep = sweep;
@@ -80,6 +81,7 @@ public final class CapSelSimulation {
             this.explicitSeed = explicitSeed;
             this.randomSeed = randomSeed;
             this.spoofDistance = spoofDistance;
+            this.spoofDistances = spoofDistances;
         }
 
         public static RunRequest parse(String[] args) {
@@ -91,6 +93,7 @@ public final class CapSelSimulation {
             long baseSeed = DEFAULT_BASE_SEED;
             double bearing = 0.0;
             Double spoofDistance = null;
+            double[] spoofDistances = null;
 
             for (int i = 1; i < args.length; i++) {
                 if ("sweep".equalsIgnoreCase(args[i])) {
@@ -120,6 +123,13 @@ public final class CapSelSimulation {
                     }
                     baseSeed = parseSeed(args[i].substring("--seed=".length()));
                     explicitSeed = true;
+                } else if ("--spoof-distances".equalsIgnoreCase(args[i])) {
+                    if (++i >= args.length || args[i].startsWith("--")) {
+                        throw new IllegalArgumentException("--spoof-distances requires a comma-separated list.");
+                    }
+                    spoofDistances = parseSpoofDistances(args[i]);
+                } else if (args[i].startsWith("--spoof-distances=")) {
+                    spoofDistances = parseSpoofDistances(args[i].substring("--spoof-distances=".length()));
                 } else if ("--spoof-distance".equalsIgnoreCase(args[i])) {
                     if (++i >= args.length || args[i].startsWith("--")) {
                         throw new IllegalArgumentException("--spoof-distance requires a value.");
@@ -136,8 +146,36 @@ public final class CapSelSimulation {
             if (spoofDistance != null && attackType != AttackType.SPOOF) {
                 throw new IllegalArgumentException("--spoof-distance is only available for spoof runs.");
             }
+            if (spoofDistances != null && (attackType != AttackType.SPOOF || !sweep)) {
+                throw new IllegalArgumentException("--spoof-distances requires a spoof sweep.");
+            }
+            if (spoofDistances != null && spoofDistance != null) {
+                throw new IllegalArgumentException("Choose --spoof-distance or --spoof-distances, not both.");
+            }
             return new RunRequest(attackType, bearing, sweep, quick,
-                    baseSeed, explicitSeed, randomSeed, spoofDistance);
+                    baseSeed, explicitSeed, randomSeed, spoofDistance, spoofDistances);
+        }
+
+        private static double[] parseSpoofDistances(String value) {
+            double[] distances = Arrays.stream(value.split(",", -1))
+                    .map(String::trim).mapToDouble(RunRequest::parseSpoofDistance).sorted().toArray();
+            if (Arrays.stream(distances).distinct().count() != distances.length) {
+                throw new IllegalArgumentException("--spoof-distances must contain unique distances.");
+            }
+            return distances;
+        }
+
+        boolean isDistanceSweep() {
+            return spoofDistances != null;
+        }
+
+        double[] configuredSpoofDistances() {
+            return spoofDistances == null ? new double[0] : spoofDistances.clone();
+        }
+
+        RunRequest atSpoofDistance(double distance) {
+            return new RunRequest(attackType, attackerBearing, sweep, quick,
+                    baseSeed, explicitSeed, randomSeed, distance, null);
         }
 
         private static double parseSpoofDistance(String value) {
@@ -190,6 +228,7 @@ public final class CapSelSimulation {
     static final double ROAD_END = 4000.0;
     static final double RIGHT_LANE_Y = 2.0;
     static final double LEFT_LANE_Y = 6.0;
+    static final double EMERGENCY_LANE_Y = 10.0;
     private static final double LANE_MID_Y = 4.0;
     private static final double LANE_WIDTH = 4.0;
     private static final double VEHICLE_LENGTH = 5.0;
@@ -213,25 +252,16 @@ public final class CapSelSimulation {
 
     // Controller limits
     private static final double RETURN_CLEARANCE = 18.0;
-    private static final double ABORT_DISTANCE = 220.0;
     private static final int ESTIMATED_OVERTAKE_STEPS = 8;
-    private static final double OVERTAKE_MARGIN = 40.0;
     private static final double BORDERLINE_MARGIN = 1.0;
 
-    // Oncoming traffic is generated from a randomized time headway. The baseline
-    // includes both the RSS following distance and the controller's overtaking
-    // clearance, so the denser stream still contains usable passing windows.
-    static final double ONCOMING_SAFE_FOLLOWING_DISTANCE = Math.max(
-            calculateRssSafetyDistance(ONCOMING_SPEED, ONCOMING_SPEED),
-            requiredOvertakeDistance(DESIRED_SPEED));
-    static final int MIN_ONCOMING_SPAWN_INTERVAL = (int) Math.ceil(
-            ONCOMING_SAFE_FOLLOWING_DISTANCE / ONCOMING_SPEED);
-    static final int MAX_ONCOMING_SPAWN_INTERVAL = (int) Math.floor(
-            2.0 * ONCOMING_SAFE_FOLLOWING_DISTANCE / ONCOMING_SPEED);
-    private static final double MIN_ONCOMING_GAP =
-            MIN_ONCOMING_SPAWN_INTERVAL * ONCOMING_SPEED;
-    static final int ONCOMING_COUNT = (int) Math.ceil(
-            (ROAD_END - ROAD_START) / MIN_ONCOMING_GAP) + 2;
+    // One step represents one second for the traffic-rate conversion.
+    static final double ONCOMING_VEHICLES_PER_HOUR = 100.0;
+    private static final double MEAN_ONCOMING_HEADWAY = 3600.0 / ONCOMING_VEHICLES_PER_HOUR;
+    private static final int MIN_ONCOMING_HEADWAY = (int) Math.ceil(
+            calculateRssSafetyDistance(ONCOMING_SPEED, ONCOMING_SPEED) / ONCOMING_SPEED);
+    private static final int ONCOMING_COUNT = (int) Math.ceil(
+            (ROAD_END - ROAD_START) / (MIN_ONCOMING_HEADWAY * ONCOMING_SPEED)) + 2;
     private static final double INACTIVE_ONCOMING_X = -1_000_000.0;
 
     // Perception values. The effective range deliberately approximates the
@@ -248,6 +278,8 @@ public final class CapSelSimulation {
 
     // Attack values
     private static final int ATTACK_WINDOW_STEPS = 3;
+    // An attack input, independent of the controller's calculated abort clearance.
+    static final double DEFAULT_SPOOF_DISTANCE = 219.0;
     private static final double[] SWEEP_ATTACKER_BEARINGS = {
         0.0, 2.5, 5.0, 7.5, 10.0, 12.5, 15.0, 17.5, 20.0
     };
@@ -304,6 +336,7 @@ public final class CapSelSimulation {
     static final double MODE_MOVE_RIGHT = 3.0;
     static final double MODE_ABORT = 4.0;
     static final double MODE_CRUISE = 5.0;
+    static final double MODE_CRASH_AVOIDANCE = 6.0;
 
     // State indexes
     private static final int egoX = 0;
@@ -345,7 +378,8 @@ public final class CapSelSimulation {
     private static final int controllerMode = attackSuccessProbability + 1;
     private static final int overtakeComplete = controllerMode + 1;
     private static final int abortCount = overtakeComplete + 1;
-    private static final int NUMBER_OF_VARIABLES = abortCount + 1;
+    private static final int crashAvoidanceCount = abortCount + 1;
+    private static final int NUMBER_OF_VARIABLES = crashAvoidanceCount + 1;
 
     private final RunRequest request;
 
@@ -374,7 +408,16 @@ public final class CapSelSimulation {
         System.out.printf(Locale.US, "Reproduce with: --seed %d%n", seeds.base);
         System.out.printf("Output root: %s%n", outputRoot.toAbsolutePath().normalize());
 
-        if (request.isSweep()) {
+        if (request.isDistanceSweep()) {
+            writeSweepManifest(outputRoot);
+            for (double distance : request.spoofDistances) {
+                CapSelSimulation simulation = new CapSelSimulation(request.atSpoofDistance(distance));
+                Path distanceDirectory = outputRoot.resolve("distance_" + distance);
+                for (double bearing : SWEEP_ATTACKER_BEARINGS) {
+                    simulation.runOneConfiguration(bearing, seeds, distanceDirectory);
+                }
+            }
+        } else if (request.isSweep()) {
             for (double bearing : SWEEP_ATTACKER_BEARINGS) {
                 runOneConfiguration(bearing, seeds, outputRoot);
             }
@@ -392,18 +435,33 @@ public final class CapSelSimulation {
         }
         String attack = request.attackType.name().toLowerCase(Locale.ROOT);
         String batch = attack + "_seed_" + Long.toUnsignedString(baseSeed);
-        if (request.spoofDistance != null) {
+        if (request.isDistanceSweep()) {
+            batch += "_distance_sweep";
+        } else if (request.spoofDistance != null) {
             batch += "_distance_" + request.spoofDistance;
         }
         return output.resolve(batch);
+    }
+
+    private void writeSweepManifest(Path outputRoot) throws IOException {
+        try (FileWriter writer = new FileWriter(outputRoot.resolve("sweep_manifest.csv").toFile())) {
+            writer.write("spoof_distance,attacker_bearing_degrees,relative_directory\n");
+            for (double distance : request.spoofDistances) {
+                for (double bearing : SWEEP_ATTACKER_BEARINGS) {
+                    writer.write(Double.toString(distance) + "," + bearing + ",distance_" + distance
+                            + "/" + conditionLabel(request.attackType, bearing) + "\n");
+                }
+            }
+        }
     }
 
     private void runOneConfiguration(double bearing, SeedSet seeds, Path outputRoot)
             throws IOException {
         validateBearing(bearing);
 
-        int evolutionSize = request.quick ? 3 : 100;
-        int perturbationSize = request.quick ? 3 : 100;
+        int runCount = request.quick ? 3 : 1_000;
+        int evolutionSize = request.quick ? 3 : 1_000;
+        int perturbationScale = request.quick ? 3 : 10;
         int trajectorySize = request.quick ? 8 : 10000;
 
         ControlledSystem system = createSystem(seededRandom(seeds.base));
@@ -423,13 +481,19 @@ public final class CapSelSimulation {
         System.out.printf(Locale.US, "Success probability: %.3f%n",
                 successProbability(request.attackType, bearing));
         System.out.printf(Locale.US,
-                "Oncoming spawn interval: %d-%d steps (%.1f-%.1f distance units)%n",
-                MIN_ONCOMING_SPAWN_INTERVAL,
-                MAX_ONCOMING_SPAWN_INTERVAL,
-                MIN_ONCOMING_SPAWN_INTERVAL * ONCOMING_SPEED,
-                MAX_ONCOMING_SPAWN_INTERVAL * ONCOMING_SPEED);
+                "Oncoming traffic: %.0f vehicles/hour, mean headway %.1f steps%n",
+                ONCOMING_VEHICLES_PER_HOUR, MEAN_ONCOMING_HEADWAY);
+        if (request.attackType == AttackType.SPOOF) {
+            System.out.printf(Locale.US,
+                    "Spoof trigger: MOVE_LEFT or PASS; false-vehicle distance: %.1f units%n",
+                    request.spoofDistance == null ? DEFAULT_SPOOF_DISTANCE : request.spoofDistance);
+        }
 
-        writeAttackSummary(outputDirectory, bearing, seeds);
+        System.out.printf(Locale.US,
+                "Saving %d runs per condition; property sampling: %d base states x %d replicas%n",
+                runCount, evolutionSize, perturbationScale);
+
+        writeAttackSummary(outputDirectory, bearing, seeds, runCount, evolutionSize, perturbationScale);
         writeSimulationToCsv(
                 seededRandom(seeds.simulationEnvironment),
                 labels,
@@ -437,20 +501,31 @@ public final class CapSelSimulation {
                 getAttack(bearing, seededRandom(seeds.simulationAttack)),
                 system,
                 outputDirectory.resolve("simulation_data.csv"));
-        int nominalCrashCount = writeRunsToCsv(
+        RunCounts nominalCounts = writeRunsToCsv(
                 seededRandom(seeds.runsEnvironment),
                 labels,
                 expressions,
                 Perturbation.NONE,
                 system,
-                perturbationSize, "nominal", outputDirectory.resolve("runs_nominal.csv"));
-        int attackedCrashCount = writeRunsToCsv(
+                runCount, "nominal", outputDirectory.resolve("runs_nominal.csv"));
+        RunCounts attackedCounts = writeRunsToCsv(
                 seededRandom(seeds.runsEnvironment),
                 labels,
                 expressions,
                 getAttack(bearing, seededRandom(seeds.runsAttack)),
                 system,
-                perturbationSize, condition, outputDirectory.resolve("runs_attacked.csv"));
+                runCount, condition, outputDirectory.resolve("runs_attacked.csv"));
+        try (FileWriter writer = new FileWriter(outputDirectory.resolve("crash_count.txt").toFile())) {
+            writer.write(attackedCounts.crashes() + "/" + runCount + System.lineSeparator());
+        }
+        try (FileWriter writer = new FileWriter(outputDirectory.resolve("crash_avoidance_count.txt").toFile())) {
+            writer.write(attackedCounts.crashAvoidances() + "/" + runCount + System.lineSeparator());
+        }
+        System.out.println("Nominal crashes: " + nominalCounts.crashes() + "/" + runCount);
+        System.out.println("Attacked crashes: " + attackedCounts.crashes() + "/" + runCount);
+        System.out.println("Nominal crash avoidances: " + nominalCounts.crashAvoidances() + "/" + runCount);
+        System.out.println("Attacked crash avoidances: " + attackedCounts.crashAvoidances() + "/" + runCount);
+
         writeAverageTrajectories(
                 seededRandom(seeds.trajectoryEnvironment),
                 Perturbation.NONE,
@@ -461,9 +536,8 @@ public final class CapSelSimulation {
                 getAttack(bearing, seededRandom(seeds.trajectoryAttack)),
                 system,
                 trajectorySize, "attacked_", outputDirectory);
-        evaluateProperties(propertyRandom, system, nominalSequence, attackFactory,
-                perturbationSize, condition, nominalCrashCount, attackedCrashCount,
-                outputDirectory);
+        evaluateProperties(propertyRandom, nominalSequence, attackFactory,
+                perturbationScale, condition, outputDirectory);
     }
 
     private static DefaultRandomGenerator seededRandom(long seed) {
@@ -534,6 +608,7 @@ public final class CapSelSimulation {
         values.add(new DataStateUpdate(controllerMode, MODE_FOLLOW));
         values.add(new DataStateUpdate(overtakeComplete, 0.0));
         values.add(new DataStateUpdate(abortCount, 0.0));
+        values.add(new DataStateUpdate(crashAvoidanceCount, 0.0));
 
         DataState initialized = state.apply(values);
         return initialized.apply(computeCleanLidarUpdates(
@@ -558,16 +633,16 @@ public final class CapSelSimulation {
     }
 
     static int sampleOncomingSpawnInterval(RandomGenerator random) {
-        int intervalCount = MAX_ONCOMING_SPAWN_INTERVAL
-                - MIN_ONCOMING_SPAWN_INTERVAL + 1;
-        return MIN_ONCOMING_SPAWN_INTERVAL
-                + (int) Math.floor(random.nextDouble() * intervalCount);
+        // A shifted geometric distribution gives variable spacing and occasional long gaps.
+        double tailMean = MEAN_ONCOMING_HEADWAY - MIN_ONCOMING_HEADWAY;
+        if (tailMean < 0.0) {
+            throw new IllegalStateException("Oncoming traffic rate exceeds the minimum RSS headway.");
+        }
+        double logTail = Math.log1p(-1.0 / (tailMean + 1.0));
+        return MIN_ONCOMING_HEADWAY + (int) Math.floor(Math.log1p(-random.nextDouble()) / logTail);
     }
 
-    /**
-     * The controller keeps the action pattern from the two-car example.
-     * The LiDAR sectors replace the direct object-state checks.
-     */
+    /** The controller observes ego-relative LiDAR and checks abort safety each tick. */
     private Controller getController() {
         Controller[] holder = new Controller[1];
         holder[0] = Controller.doAction(
@@ -579,19 +654,31 @@ public final class CapSelSimulation {
     private static List<DataStateUpdate> getControllerUpdates(DataState state) {
         List<DataStateUpdate> updates = new LinkedList<>();
 
-        // Match the two-lane controller: an action runs for its complete timer
-        // interval before the controller selects another action.
+        if (state.get(controllerMode) == MODE_CRASH_AVOIDANCE) {
+            return getCrashAvoidanceUpdates(state);
+        }
+        if (state.get(controllerMode) == MODE_ABORT) {
+            if (shouldUseCrashAvoidance(state)) {
+                return getCrashAvoidanceUpdates(state);
+            }
+            if (state.get(egoTimer) > 0.0) {
+                return updates;
+            }
+            return state.get(egoY) <= RIGHT_LANE_Y
+                    ? getCompletedAbortUpdates(state) : getAbortUpdates(state);
+        }
+
+        // Safety monitoring can interrupt a timed overtake action. Waiting until
+        // its timer expires would invalidate the calculated one-tick reaction budget.
+        if (mustAbortOvertake(state)) {
+            if (shouldUseCrashAvoidance(state)) {
+                return getCrashAvoidanceUpdates(state);
+            }
+            return getAbortUpdates(state);
+        }
+
         if (state.get(egoTimer) > 0.0) {
             return updates;
-        }
-
-        if (state.get(controllerMode) == MODE_ABORT
-                && state.get(egoLane) < 0.5) {
-            return getCompletedAbortUpdates(state);
-        }
-
-        if (mustAbortOvertake(state)) {
-            return getAbortUpdates(state);
         }
 
         if (state.get(egoLane) < 0.5) {
@@ -645,10 +732,9 @@ public final class CapSelSimulation {
 
     private static List<DataStateUpdate> getAbortUpdates(DataState state) {
         List<DataStateUpdate> updates = new LinkedList<>();
-        double[] decision = twoLaneAbortDecision(
-                state.get(egoAheadOfLead) > 0.5,
-                distanceToLead(state),
-                state.get(safetyGap));
+        double[] decision = state.get(egoMove) == LANE_RIGHT
+                ? new double[] { IDLE, LANE_RIGHT }
+                : rssAbortDecision(state.get(egoSpeed), state.get(leadX) - state.get(egoX), state.get(leadSpeed));
 
         updates.add(new DataStateUpdate(intention, decision[0]));
         updates.add(new DataStateUpdate(egoMove, decision[1]));
@@ -685,20 +771,128 @@ public final class CapSelSimulation {
         return updates;
     }
 
-    /**
-     * Literal CapSel mapping of the two-lane controller's left-lane branch
-     * when the other vehicle occupies that lane. Index 0 is the longitudinal
-     * intention and index 1 is the lateral movement.
-     */
-    static double[] twoLaneAbortDecision(boolean egoAhead,
-            double leadDistance, double safetyDistance) {
-        if (leadDistance > safetyDistance || egoAhead) {
+    /** Return right only with RSS clearance; otherwise brake to drop behind the lead. */
+    static double[] rssAbortDecision(double speed, double leadOffset, double leadVelocity) {
+        double rss = leadOffset >= 0.0
+                ? calculateRssSafetyDistance(speed, leadVelocity)
+                : calculateRssSafetyDistance(leadVelocity, speed);
+        if (Math.abs(leadOffset) >= VEHICLE_LENGTH + rss) {
             return new double[] { IDLE, LANE_RIGHT };
         }
-        if (leadDistance == safetyDistance) {
-            return new double[] { IDLE, 0.0 };
-        }
         return new double[] { SLOWER, 0.0 };
+    }
+
+    private static List<DataStateUpdate> getCrashAvoidanceUpdates(DataState state) {
+        List<DataStateUpdate> updates = new LinkedList<>();
+        updates.add(new DataStateUpdate(intention, SLOWER));
+        updates.add(new DataStateUpdate(egoMove,
+                state.get(egoY) < EMERGENCY_LANE_Y ? LANE_LEFT : 0.0));
+        updates.add(new DataStateUpdate(egoTimer, 0.0));
+        updates.add(new DataStateUpdate(controllerMode, MODE_CRASH_AVOIDANCE));
+        if (state.get(controllerMode) != MODE_CRASH_AVOIDANCE && state.get(crash) < 0.5) {
+            updates.add(new DataStateUpdate(crashAvoidanceCount, state.get(crashAvoidanceCount) + 1.0));
+            if (state.get(controllerMode) != MODE_ABORT) {
+                updates.add(new DataStateUpdate(abortCount, state.get(abortCount) + 1.0));
+            }
+        }
+        return updates;
+    }
+
+    private static boolean shouldUseCrashAvoidance(DataState state) {
+        if (state.get(crash) > 0.5 || state.get(egoY) <= RIGHT_LANE_Y + 0.1) {
+            return false;
+        }
+        double threatDistance = perceivedOncomingDistance(state);
+        if (!Double.isFinite(threatDistance)) {
+            return false;
+        }
+        boolean alreadyAborting = state.get(controllerMode) == MODE_ABORT;
+        boolean returningRight = state.get(egoMove) == LANE_RIGHT;
+        return abortPathCollides(
+                state.get(egoSpeed), state.get(egoY),
+                state.get(leadX) - state.get(egoX), state.get(leadSpeed), threatDistance,
+                alreadyAborting || returningRight ? state.get(egoTimer) : 0.0,
+                state.get(intention), state.get(egoMove));
+    }
+
+    private static double perceivedOncomingDistance(DataState state) {
+        double threatDistance = Double.POSITIVE_INFINITY;
+        int[] types = { lidarLeftType, lidarCentreType, lidarRightType };
+        int[] distances = { lidarLeftDistance, lidarCentreDistance, lidarRightDistance };
+        for (int i = 0; i < types.length; i++) {
+            if (isThreatType(state.get(types[i]))) {
+                double distance = state.get(distances[i]);
+                double lateral = LEFT_LANE_Y - state.get(egoY);
+                threatDistance = Math.min(threatDistance,
+                        Math.sqrt(Math.max(0.0, distance * distance - lateral * lateral)));
+            }
+        }
+        return threatDistance;
+    }
+
+    private record AbortProjection(double clearance, boolean collision) { }
+
+    /** Check whether an abort is unsafe even with maximum available braking. */
+    static boolean abortPathCollides(double speed, double y, double leadOffset,
+            double leadVelocity, double oncomingOffset, double timer,
+            double action, double move) {
+        return abortPathCollides(speed, y, leadOffset, leadVelocity, oncomingOffset,
+                timer, action, move, MAX_BRAKE);
+    }
+
+    static boolean abortPathCollides(double speed, double y, double leadOffset,
+            double leadVelocity, double oncomingOffset, double timer,
+            double action, double move, double brake) {
+        return projectAbort(speed, y, leadOffset, leadVelocity, ONCOMING_SPEED,
+                oncomingOffset, timer, action, move, brake, 0.0).collision();
+    }
+
+    private static AbortProjection projectAbort(double speed, double y, double leadOffset,
+            double leadVelocity, double oncomingVelocity, double oncomingOffset,
+            double timer, double action, double move, double brake, double idleAcceleration) {
+        double closingDistance = 0.0;
+        for (int step = 0; step < HORIZON; step++) {
+            if (y <= RIGHT_LANE_Y) {
+                return new AbortProjection(closingDistance + VEHICLE_LENGTH, false);
+            }
+            if (timer <= 0.0) {
+                double[] decision = rssAbortDecision(speed, leadOffset, leadVelocity);
+                action = decision[0];
+                move = decision[1];
+                timer = LANE_CHANGE_STEPS;
+            }
+            double acceleration = action == SLOWER ? -brake
+                    : action == FASTER ? MAX_ACCELERATION : idleAcceleration;
+            double nextSpeed = clamp(speed + acceleration, 0.0, MAX_SPEED);
+            double travel = 0.5 * (speed + nextSpeed);
+            double nextY = clamp(y + (LANE_WIDTH / LANE_CHANGE_STEPS) * move,
+                    RIGHT_LANE_Y, LEFT_LANE_Y);
+            double nextLead = leadOffset + leadVelocity - travel;
+            double nextOncoming = oncomingOffset - oncomingVelocity - travel;
+            closingDistance += oncomingVelocity + travel;
+            if (sweptVehiclesOverlap(leadOffset, nextLead, RIGHT_LANE_Y - y, RIGHT_LANE_Y - nextY)
+                    || (Double.isFinite(oncomingOffset) && sweptVehiclesOverlap(oncomingOffset, nextOncoming,
+                            LEFT_LANE_Y - y, LEFT_LANE_Y - nextY))) {
+                return new AbortProjection(Double.POSITIVE_INFINITY, true);
+            }
+            if (nextY <= RIGHT_LANE_Y) {
+                // The model's lead maintains its speed. Predict the extra gap consumed
+                // while braking down to that speed after returning behind it.
+                double closingSpeed = Math.max(0.0, nextSpeed - leadVelocity);
+                double stoppingGap = closingSpeed * closingSpeed / (2.0 * brake);
+                boolean collision = nextLead > 0.0 && nextLead <= VEHICLE_LENGTH + stoppingGap;
+                return new AbortProjection(closingDistance + VEHICLE_LENGTH, collision);
+            }
+            speed = nextSpeed;
+            y = nextY;
+            leadOffset = nextLead;
+            oncomingOffset = nextOncoming;
+            timer = Math.max(0.0, timer - 1.0);
+            if (nextY <= RIGHT_LANE_Y || nextY >= LEFT_LANE_Y) {
+                move = 0.0;
+            }
+        }
+        return new AbortProjection(Double.POSITIVE_INFINITY, true);
     }
 
     private static double distanceToLead(DataState state) {
@@ -711,11 +905,50 @@ public final class CapSelSimulation {
         if (state.get(egoY) <= RIGHT_LANE_Y + 0.1) {
             return false;
         }
-        boolean centreThreat = isThreatType(state.get(lidarCentreType))
-                && state.get(lidarCentreDistance) < ABORT_DISTANCE;
-        boolean leftThreat = isThreatType(state.get(lidarLeftType))
-                && state.get(lidarLeftDistance) < ABORT_DISTANCE;
-        return centreThreat || leftThreat;
+        double oncomingDistance = perceivedOncomingDistance(state);
+        // A safe completion is also a valid exit. Do not brake back alongside
+        // the lead when finishing the pass already clears the oncoming vehicle.
+        return Double.isFinite(oncomingDistance)
+                && oncomingDistance <= requiredAbortDistance(state)
+                && oncomingDistance <= requiredPassDistance(state);
+    }
+
+    private static double requiredAbortDistance(DataState state) {
+        if (state.get(egoY) <= RIGHT_LANE_Y + 0.1 || state.get(controllerMode) == MODE_CRASH_AVOIDANCE) {
+            return 0.0;
+        }
+        if (state.get(controllerMode) == MODE_ABORT) {
+            return projectAbort(state.get(egoSpeed), state.get(egoY),
+                    state.get(leadX) - state.get(egoX), state.get(leadSpeed), ONCOMING_SPEED,
+                    Double.POSITIVE_INFINITY, state.get(egoTimer), state.get(intention), state.get(egoMove),
+                    MIN_BRAKE, 0.0).clearance();
+        }
+        return requiredAbortDistance(state.get(egoSpeed), state.get(egoY),
+                state.get(leadX) - state.get(egoX), state.get(leadSpeed), ONCOMING_SPEED,
+                state.get(intention), state.get(egoMove));
+    }
+
+    /**
+     * Calculate the clearance needed to abort now or after one more controller tick.
+     * Use the weakest normal braking and the largest acceleration allowed by the
+     * current action, then wait for an RSS merge gap and finish the lane change.
+     */
+    static double requiredAbortDistance(double speed, double y, double leadOffset,
+            double leadVelocity, double oncomingVelocity, double action, double move) {
+        if (y <= RIGHT_LANE_Y) {
+            return 0.0;
+        }
+        double returnTimer = move == LANE_RIGHT ? LANE_CHANGE_STEPS : 0.0;
+        AbortProjection now = projectAbort(speed, y, leadOffset, leadVelocity, oncomingVelocity,
+                Double.POSITIVE_INFINITY, returnTimer, IDLE, move, MIN_BRAKE, 0.0);
+        double acceleration = action == SLOWER ? -MIN_BRAKE : action == FASTER ? MAX_ACCELERATION : IDLE_OFFSET;
+        double nextSpeed = clamp(speed + acceleration, 0.0, MAX_SPEED);
+        double travel = 0.5 * (speed + nextSpeed);
+        double nextY = clamp(y + (LANE_WIDTH / LANE_CHANGE_STEPS) * move, RIGHT_LANE_Y, LEFT_LANE_Y);
+        AbortProjection delayed = projectAbort(nextSpeed, nextY, leadOffset + leadVelocity - travel,
+                leadVelocity, oncomingVelocity, Double.POSITIVE_INFINITY, returnTimer,
+                IDLE, move, MIN_BRAKE, 0.0);
+        return Math.max(now.clearance(), travel + oncomingVelocity + delayed.clearance());
     }
 
     private static boolean isThreatType(double type) {
@@ -748,48 +981,75 @@ public final class CapSelSimulation {
      */
     static double requiredOvertakeDistance(double currentEgoSpeed,
             double currentLeadSpeed, double currentLeadDistance) {
-        double projectedEgoSpeed = clamp(currentEgoSpeed, 0.0, MAX_SPEED);
-        double relativeDistanceRemaining = Math.max(0.0, currentLeadDistance)
-                + RETURN_CLEARANCE;
-        double oncomingClosingDistance = 0.0;
-        int projectedSteps = 0;
-
-        while (relativeDistanceRemaining > 0.0 && projectedSteps < HORIZON) {
-            double nextEgoSpeed = Math.min(
-                    MAX_SPEED,
-                    projectedEgoSpeed + MIN_PASS_ACCELERATION);
-            double egoTravel = 0.5 * (projectedEgoSpeed + nextEgoSpeed);
-
-            relativeDistanceRemaining -= egoTravel - currentLeadSpeed;
-            oncomingClosingDistance += egoTravel + ONCOMING_SPEED;
-            projectedEgoSpeed = nextEgoSpeed;
-            projectedSteps++;
-        }
-
-        if (relativeDistanceRemaining > 0.0) {
+        if (currentLeadSpeed >= MAX_SPEED) {
             return Double.POSITIVE_INFINITY;
         }
+        return projectOvertakeClearance(currentEgoSpeed, RIGHT_LANE_Y,
+                currentLeadDistance, currentLeadSpeed, false);
+    }
 
-        // The ego remains exposed to oncoming traffic while moving back right.
-        oncomingClosingDistance += LANE_CHANGE_STEPS
-                * (projectedEgoSpeed + ONCOMING_SPEED);
-        // A nominal pass must finish before the oncoming vehicle reaches the
-        // abort boundary. The extra margin absorbs projection and timing
-        // variation without weakening the copied two-lane abort behaviour.
-        return oncomingClosingDistance + ABORT_DISTANCE + OVERTAKE_MARGIN;
+    private static double requiredPassDistance(DataState state) {
+        if (state.get(egoY) <= RIGHT_LANE_Y || state.get(controllerMode) == MODE_CRASH_AVOIDANCE) {
+            return 0.0;
+        }
+        return projectOvertakeClearance(state.get(egoSpeed), state.get(egoY),
+                state.get(leadX) - state.get(egoX), state.get(leadSpeed),
+                state.get(egoMove) == LANE_RIGHT);
+    }
+
+    /**
+     * The slowest permitted acceleration bounds the time to finish the pass.
+     * The fastest permitted motion over that entire time bounds the distance
+     * closed by oncoming traffic. This covers intermediate random accelerations.
+     */
+    private static double projectOvertakeClearance(double speed, double y,
+            double leadOffset, double leadVelocity, boolean returning) {
+        double slowSpeed = clamp(speed, 0.0, MAX_SPEED);
+        double fastSpeed = slowSpeed;
+        double closingDistance = 0.0;
+        int leftStepsRemaining = (int) Math.ceil((LEFT_LANE_Y - y) / (LANE_WIDTH / LANE_CHANGE_STEPS));
+        for (int step = 0; step < HORIZON; step++) {
+            returning |= leftStepsRemaining <= 0 && leadOffset <= -RETURN_CLEARANCE;
+            double nextSlowSpeed = clamp(slowSpeed + (returning ? -IDLE_OFFSET : MIN_PASS_ACCELERATION), 0.0, MAX_SPEED);
+            double nextFastSpeed = clamp(fastSpeed + (returning ? IDLE_OFFSET : MAX_ACCELERATION), 0.0, MAX_SPEED);
+            closingDistance += 0.5 * (fastSpeed + nextFastSpeed) + ONCOMING_SPEED;
+            leadOffset += leadVelocity - 0.5 * (slowSpeed + nextSlowSpeed);
+            y = clamp(y + (returning ? -1.0 : leftStepsRemaining > 0 ? 1.0 : 0.0)
+                    * LANE_WIDTH / LANE_CHANGE_STEPS, RIGHT_LANE_Y, LEFT_LANE_Y);
+            slowSpeed = nextSlowSpeed;
+            fastSpeed = nextFastSpeed;
+            leftStepsRemaining--;
+            if (returning && y <= RIGHT_LANE_Y) {
+                return closingDistance + VEHICLE_LENGTH;
+            }
+        }
+        return Double.POSITIVE_INFINITY;
     }
 
     private static List<DataStateUpdate> getEnvironmentUpdates(RandomGenerator random, DataState state) {
         List<DataStateUpdate> updates = new LinkedList<>();
 
+        // Keep the environment stream aligned across nominal and emergency runs:
+        // traffic spawning must not change merely because braking is deterministic.
+        double accelerationSample = random.nextDouble();
         double requestedAcceleration;
-        if (state.get(intention) == FASTER) {
-            requestedAcceleration = MAX_ACCELERATION - random.nextDouble() * FAST_OFFSET;
+        boolean hardAbortBraking = state.get(controllerMode) == MODE_ABORT
+                && state.get(intention) == SLOWER
+                && abortPathCollides(state.get(egoSpeed), state.get(egoY),
+                        state.get(leadX) - state.get(egoX), state.get(leadSpeed),
+                        perceivedOncomingDistance(state), state.get(egoTimer),
+                        state.get(intention), state.get(egoMove), MIN_BRAKE);
+        if (state.get(controllerMode) == MODE_CRASH_AVOIDANCE || hardAbortBraking) {
+            requestedAcceleration = -MAX_BRAKE;
+        } else if (state.get(controllerMode) == MODE_ABORT && state.get(intention) == IDLE) {
+            requestedAcceleration = 0.0;
+        } else if (state.get(intention) == FASTER) {
+            requestedAcceleration = MAX_ACCELERATION - accelerationSample * FAST_OFFSET;
         } else if (state.get(intention) == SLOWER) {
             requestedAcceleration = -Math.min(MAX_BRAKE,
-                    Math.max(MIN_BRAKE, MAX_BRAKE - random.nextDouble() * SLOW_OFFSET));
+                    Math.max(MIN_BRAKE, MAX_BRAKE - accelerationSample * SLOW_OFFSET));
         } else {
-            requestedAcceleration = random.nextDouble() * (2.0 * IDLE_OFFSET) - IDLE_OFFSET;
+            requestedAcceleration = accelerationSample * (2.0 * IDLE_OFFSET) - IDLE_OFFSET;
         }
 
         double newEgoSpeed = clamp(
@@ -798,20 +1058,26 @@ public final class CapSelSimulation {
                 MAX_SPEED);
         double newAcceleration = newEgoSpeed - state.get(egoSpeed);
         double egoTravel = 0.5 * (state.get(egoSpeed) + newEgoSpeed);
-        double newEgoX = state.get(egoX) + egoTravel;
+        double currentEgoX = state.get(egoX);
+        double currentEgoY = state.get(egoY);
+        double newEgoX = currentEgoX + egoTravel;
         double newEgoY = clamp(
-                state.get(egoY) + (LANE_WIDTH / LANE_CHANGE_STEPS) * state.get(egoMove),
+                currentEgoY + (LANE_WIDTH / LANE_CHANGE_STEPS) * state.get(egoMove),
                 RIGHT_LANE_Y,
-                LEFT_LANE_Y);
-        double newEgoLane = newEgoY >= LANE_MID_Y ? 1.0 : 0.0;
+                EMERGENCY_LANE_Y);
+        double newEgoLane = newEgoY >= (LEFT_LANE_Y + EMERGENCY_LANE_Y) / 2.0
+                ? 2.0 : newEgoY >= LANE_MID_Y ? 1.0 : 0.0;
         double newMove = state.get(egoMove);
-        if ((newEgoY >= LEFT_LANE_Y && newMove == LANE_LEFT)
+        double targetLeftY = state.get(controllerMode) == MODE_CRASH_AVOIDANCE
+                ? EMERGENCY_LANE_Y : LEFT_LANE_Y;
+        if ((newEgoY >= targetLeftY && newMove == LANE_LEFT)
                 || (newEgoY <= RIGHT_LANE_Y && newMove == LANE_RIGHT)) {
             newMove = 0.0;
         }
         double newTimer = Math.max(0.0, state.get(egoTimer) - 1.0);
 
-        double newLeadX = state.get(leadX) + state.get(leadSpeed);
+        double currentLeadX = state.get(leadX);
+        double newLeadX = currentLeadX + state.get(leadSpeed);
         double[] newOncomingX = new double[ONCOMING_COUNT];
         int availableSlot = -1;
         for (int i = 0; i < ONCOMING_COUNT; i++) {
@@ -834,9 +1100,11 @@ public final class CapSelSimulation {
         }
 
         double newSpawnTimer = state.get(oncomingSpawnTimer) - 1.0;
+        int spawnedSlot = -1;
         if (newSpawnTimer <= 0.0) {
             if (availableSlot >= 0) {
-                newOncomingX[availableSlot] = ROAD_END;
+                spawnedSlot = availableSlot;
+                newOncomingX[spawnedSlot] = ROAD_END;
                 newSpawnTimer = sampleOncomingSpawnInterval(random);
             } else {
                 // The pool is deliberately oversized, but retry next step if it is full.
@@ -850,18 +1118,34 @@ public final class CapSelSimulation {
 
         double newCrash = state.get(crash);
         double newCrashObject = state.get(crashObject);
-        if (newCrash < 0.5 && vehiclesOverlap(newEgoX, newEgoY, newLeadX, RIGHT_LANE_Y)) {
+        if (newCrash < 0.5 && sweptVehiclesOverlap(
+                currentLeadX - currentEgoX, newLeadX - newEgoX,
+                RIGHT_LANE_Y - currentEgoY, RIGHT_LANE_Y - newEgoY)) {
             newCrash = 1.0;
             newCrashObject = OBJECT_LEAD;
         }
         if (newCrash < 0.5) {
-            for (double carX : newOncomingX) {
-                if (vehiclesOverlap(newEgoX, newEgoY, carX, LEFT_LANE_Y)) {
+            for (int i = 0; i < ONCOMING_COUNT; i++) {
+                double currentCarX = state.get(oncomingX[i]);
+                if (currentCarX == INACTIVE_ONCOMING_X) {
+                    continue;
+                }
+                // Use the existing car's motion, even if its slot is reused at the end of this step.
+                if (sweptVehiclesOverlap(
+                        currentCarX - currentEgoX, currentCarX - ONCOMING_SPEED - newEgoX,
+                        LEFT_LANE_Y - currentEgoY, LEFT_LANE_Y - newEgoY)) {
                     newCrash = 1.0;
                     newCrashObject = OBJECT_ONCOMING;
                     break;
                 }
             }
+        }
+        // A newly spawned car exists only at the end of this step.
+        if (newCrash < 0.5 && spawnedSlot >= 0
+                && Math.abs(newOncomingX[spawnedSlot] - newEgoX) <= VEHICLE_LENGTH
+                && Math.abs(LEFT_LANE_Y - newEgoY) <= VEHICLE_WIDTH) {
+            newCrash = 1.0;
+            newCrashObject = OBJECT_ONCOMING;
         }
 
         double newOvertakeComplete = state.get(overtakeComplete);
@@ -893,9 +1177,29 @@ public final class CapSelSimulation {
         return updates;
     }
 
-    private static boolean vehiclesOverlap(double x1, double y1, double x2, double y2) {
-        return Math.abs(x1 - x2) <= VEHICLE_LENGTH
-                && Math.abs(y1 - y2) <= VEHICLE_WIDTH;
+    static boolean sweptVehiclesOverlap(double startDx, double endDx, double startDy, double endDy) {
+        if (Math.min(startDy, endDy) > VEHICLE_WIDTH
+                || Math.max(startDy, endDy) < -VEHICLE_WIDTH) {
+            return false;
+        }
+
+        // Find the part of the step during which the vehicles overlap laterally.
+        double from = 0.0;
+        double to = 1.0;
+        double dy = endDy - startDy;
+        if (dy != 0.0) {
+            double first = (-VEHICLE_WIDTH - startDy) / dy;
+            double second = (VEHICLE_WIDTH - startDy) / dy;
+            from = Math.max(from, Math.min(first, second));
+            to = Math.min(to, Math.max(first, second));
+        }
+
+        // Relative motion is linear within a step. Check x only in that same time interval.
+        double dx = endDx - startDx;
+        double xAtEntry = startDx + from * dx;
+        double xAtExit = startDx + to * dx;
+        return Math.min(xAtEntry, xAtExit) <= VEHICLE_LENGTH
+                && Math.max(xAtEntry, xAtExit) >= -VEHICLE_LENGTH;
     }
 
     private static double calculateNearestOncomingTtc(double currentEgoX,
@@ -1018,7 +1322,12 @@ public final class CapSelSimulation {
         } else {
             encounterActive = 0.0;
             previousTargetDistance = EFFECTIVE_PERCEPTION_RANGE;
-            if (windowRemaining <= 0.0) {
+            boolean overtaking = state.get(controllerMode) == MODE_MOVE_LEFT
+                    || state.get(controllerMode) == MODE_PASS;
+            if (!overtaking) {
+                successful = 0.0;
+                windowRemaining = 0.0;
+            } else if (windowRemaining <= 0.0) {
                 successful = random.nextDouble() < probability ? 1.0 : 0.0;
                 attempted = 1.0;
                 windowRemaining = ATTACK_WINDOW_STEPS - 1.0;
@@ -1061,12 +1370,7 @@ public final class CapSelSimulation {
     private void addSpoofedVehicle(DataState state, List<DataStateUpdate> updates) {
         double fakeDistance = request.spoofDistance != null
                 ? request.spoofDistance
-                : Math.min(
-                        EFFECTIVE_PERCEPTION_RANGE - 1.0,
-                        requiredOvertakeDistance(
-                                state.get(egoSpeed),
-                                state.get(leadSpeed),
-                                distanceToLead(state)) - BORDERLINE_MARGIN);
+                : DEFAULT_SPOOF_DISTANCE;
 
         // The false car stays in the left road lane.
         // Its ego-relative sector changes when the ego car moves left.
@@ -1233,10 +1537,13 @@ public final class CapSelSimulation {
     }
 
     public static double rhoRoadBoundary(DataState state) {
-        return state.get(egoY) < RIGHT_LANE_Y || state.get(egoY) > LEFT_LANE_Y ? 1.0 : 0.0;
+        return state.get(egoY) < RIGHT_LANE_Y || state.get(egoY) > EMERGENCY_LANE_Y ? 1.0 : 0.0;
     }
 
     public static double rhoKeepRight(DataState state) {
+        if (state.get(controllerMode) == MODE_CRASH_AVOIDANCE) {
+            return 1.0;
+        }
         boolean unnecessaryLeftUse = state.get(egoLane) > 0.5
                 && state.get(egoAheadOfLead) > 0.5
                 && state.get(lidarRightDistance) >= RETURN_CLEARANCE
@@ -1246,7 +1553,8 @@ public final class CapSelSimulation {
     }
 
     public static double rhoSafeOvertake(DataState state) {
-        if (state.get(egoY) <= RIGHT_LANE_Y + 0.1) {
+        if (state.get(egoY) <= RIGHT_LANE_Y + 0.1
+                || state.get(egoY) > LEFT_LANE_Y + VEHICLE_WIDTH) {
             return 0.0;
         }
         double safeTtc = ESTIMATED_OVERTAKE_STEPS;
@@ -1258,16 +1566,11 @@ public final class CapSelSimulation {
     }
 
     private void evaluateProperties(RandomGenerator random,
-            ControlledSystem system,
             EvolutionSequence nominalSequence,
             Supplier<Perturbation> attackFactory,
-            int perturbationSize,
+            int perturbationScale,
             String condition,
-            int nominalCrashCount,
-            int attackedCrashCount,
             Path outputDirectory) throws IOException {
-
-        EvolutionSequence attackedSequence = nominalSequence.apply(attackFactory.get(), 0, perturbationSize);
 
         DistanceExpression impactSpeed = new AtomicDistanceExpression(
                 CapSelSimulation::rhoImpactSpeed,
@@ -1288,7 +1591,8 @@ public final class CapSelSimulation {
                 CapSelSimulation::rhoDelayedDistance,
                 (left, right) -> Math.abs(left - right));
 
-        writeAtomicDistanceCsv(impactSpeed, nominalSequence, attackedSequence,
+        writeAtomicDistanceCsv(impactSpeed, nominalSequence,
+                nominalSequence.apply(attackFactory.get(), 0, perturbationScale),
                 outputDirectory.resolve("atomic_impact_speed.csv"));
 
         RobustnessFormula impactFormula = new AtomicRobustnessFormula(
@@ -1333,15 +1637,15 @@ public final class CapSelSimulation {
                 0.01);
 
         boolean safety = new BooleanSemanticsVisitor().eval(safetyFormula)
-                .eval(perturbationSize, 0, nominalSequence);
+                .eval(perturbationScale, 0, nominalSequence);
         boolean road = new BooleanSemanticsVisitor().eval(roadFormula)
-                .eval(perturbationSize, 0, nominalSequence);
+                .eval(perturbationScale, 0, nominalSequence);
         boolean keepRight = new BooleanSemanticsVisitor().eval(keepRightFormula)
-                .eval(perturbationSize, 0, nominalSequence);
+                .eval(perturbationScale, 0, nominalSequence);
         boolean safeOvertake = new BooleanSemanticsVisitor().eval(safeOvertakeFormula)
-                .eval(perturbationSize, 0, nominalSequence);
+                .eval(perturbationScale, 0, nominalSequence);
         boolean progress = new BooleanSemanticsVisitor().eval(delayedDistanceFormula)
-                .eval(perturbationSize, 0, nominalSequence);
+                .eval(perturbationScale, 0, nominalSequence);
 
         System.out.println("SAF: " + safety);
         System.out.println("R2L: " + road);
@@ -1365,17 +1669,12 @@ public final class CapSelSimulation {
         for (int step = 0; step < threeValueData.length; step++) {
             TruthValues value = new ThreeValuedSemanticsVisitor(random, confidenceSampleSize, 1.96)
                     .eval(combined)
-                    .eval(perturbationSize, step, nominalSequence);
+                    .eval(perturbationScale, step, nominalSequence);
             threeValueData[step][0] = value == TruthValues.TRUE ? 1.0
                     : value == TruthValues.FALSE ? -1.0 : 0.0;
         }
         writeMatrixCsv(threeValueData, outputDirectory.resolve("three_value_crash.csv"));
 
-        try (FileWriter writer = new FileWriter(outputDirectory.resolve("crash_count.txt").toFile())) {
-            writer.write(attackedCrashCount + "/" + perturbationSize + System.lineSeparator());
-        }
-        System.out.println("Nominal crashes: " + nominalCrashCount + "/" + perturbationSize);
-        System.out.println("Attacked crashes: " + attackedCrashCount + "/" + perturbationSize);
     }
 
     static ArrayList<String> getOutputLabels() {
@@ -1407,6 +1706,10 @@ public final class CapSelSimulation {
         labels.add("controller_mode");
         labels.add("overtake_complete");
         labels.add("abort_count");
+        labels.add("crash_avoidance");
+        labels.add("crash_avoidance_count");
+        labels.add("required_abort_distance");
+        labels.add("required_pass_distance");
         return labels;
     }
 
@@ -1439,6 +1742,10 @@ public final class CapSelSimulation {
         expressions.add(state -> state.get(controllerMode));
         expressions.add(state -> state.get(overtakeComplete));
         expressions.add(state -> state.get(abortCount));
+        expressions.add(state -> state.get(crashAvoidanceCount) > 0.5 ? 1.0 : 0.0);
+        expressions.add(state -> state.get(crashAvoidanceCount));
+        expressions.add(CapSelSimulation::requiredAbortDistance);
+        expressions.add(CapSelSimulation::requiredPassDistance);
         return expressions;
     }
 
@@ -1455,19 +1762,36 @@ public final class CapSelSimulation {
             for (String label : labels) {
                 writer.write("," + label);
             }
-            writer.write(",attack\n");
+            writer.write(",attack,controller_mode_name\n");
+            int modeColumn = labels.indexOf("controller_mode");
             for (int step = 0; step < data.length; step++) {
                 writer.write(Integer.toString(step));
                 for (double value : data[step]) {
                     writer.write("," + String.format(Locale.US, "%.6f", value));
                 }
-                writer.write("," + request.attackType.name());
+                writer.write("," + request.attackType.name() + "," + controllerModeName(data[step][modeColumn]));
                 writer.write("\n");
             }
         }
     }
 
-    private static int writeRunsToCsv(RandomGenerator random,
+    record RunCounts(int crashes, int crashAvoidances) { }
+
+    /** Count maneuver starts only up to and including the first collision step.
+     * Controller updates precede motion, so a start on that step is still valid.
+     */
+    static RunCounts countRunOutcomes(double[][] data, int crashColumn, int avoidanceColumn) {
+        int avoidances = 0;
+        for (double[] frame : data) {
+            avoidances = Math.max(avoidances, (int) Math.round(frame[avoidanceColumn]));
+            if (frame[crashColumn] > 0.5) {
+                return new RunCounts(1, avoidances);
+            }
+        }
+        return new RunCounts(0, avoidances);
+    }
+
+    private static RunCounts writeRunsToCsv(RandomGenerator random,
             ArrayList<String> labels,
             ArrayList<DataStateExpression> expressions,
             Perturbation perturbation,
@@ -1476,30 +1800,33 @@ public final class CapSelSimulation {
             String condition,
             Path path) throws IOException {
         int crashColumn = labels.indexOf("crash");
+        int avoidanceColumn = labels.indexOf("crash_avoidance_count");
+        int modeColumn = labels.indexOf("controller_mode");
         int crashCount = 0;
+        int avoidanceCount = 0;
         try (FileWriter writer = new FileWriter(path.toFile())) {
             writer.write("run,step");
             for (String label : labels) {
                 writer.write("," + label);
             }
-            writer.write(",condition\n");
+            writer.write(",condition,controller_mode_name\n");
 
             for (int run = 0; run < runCount; run++) {
                 double[][] data = SystemState.sample(
                         random, expressions, perturbation, system, HORIZON, 1);
-                if (data[HORIZON - 1][crashColumn] > 0.5) {
-                    crashCount++;
-                }
+                RunCounts counts = countRunOutcomes(data, crashColumn, avoidanceColumn);
+                crashCount += counts.crashes();
+                avoidanceCount += counts.crashAvoidances();
                 for (int step = 0; step < data.length; step++) {
                     writer.write(run + "," + step);
                     for (double value : data[step]) {
                         writer.write("," + String.format(Locale.US, "%.6f", value));
                     }
-                    writer.write("," + condition + "\n");
+                    writer.write("," + condition + "," + controllerModeName(data[step][modeColumn]) + "\n");
                 }
             }
         }
-        return crashCount;
+        return new RunCounts(crashCount, avoidanceCount);
     }
 
     private static void writeAverageTrajectories(RandomGenerator random,
@@ -1547,17 +1874,19 @@ public final class CapSelSimulation {
         }
     }
 
-    private void writeAttackSummary(Path outputDirectory, double bearing, SeedSet seeds)
-            throws IOException {
+    private void writeAttackSummary(Path outputDirectory, double bearing, SeedSet seeds,
+            int runCount, int evolutionSize, int perturbationScale) throws IOException {
         try (FileWriter writer = new FileWriter(outputDirectory.resolve("attack_summary.csv").toFile())) {
             writer.write("attack,attacker_bearing_degrees,success_probability,window_steps,"
                     + "source_curve,interpolation_method,effective_perception_range_m,"
                     + "perception_model,seed_mode,base_seed,simulation_environment_seed,"
                     + "simulation_attack_seed,runs_environment_seed,runs_attack_seed,"
-                    + "trajectory_environment_seed,trajectory_attack_seed,property_seed,spoof_distance\n");
+                    + "trajectory_environment_seed,trajectory_attack_seed,property_seed,spoof_distance,"
+                    + "mean_oncoming_headway_steps,run_count,property_base_samples,"
+                    + "property_replicas_per_base,attack_trigger,emergency_lane_y,abort_model\n");
             writer.write(String.format(Locale.US,
                     "%s,%.3f,%.6f,%d,%s,%s,%.1f,%s,%s,"
-                            + "%d,%d,%d,%d,%d,%d,%d,%d,%s%n",
+                            + "%d,%d,%d,%d,%d,%d,%d,%d,%s,%.3f,%d,%d,%d,%s,%.1f,%s%n",
                     request.attackType,
                     bearing,
                     successProbability(request.attackType, bearing),
@@ -1577,7 +1906,19 @@ public final class CapSelSimulation {
                     seeds.trajectoryEnvironment,
                     seeds.trajectoryAttack,
                     seeds.property,
-                    request.spoofDistance == null ? "" : request.spoofDistance.toString()));
+                    request.attackType == AttackType.SPOOF
+                            ? Double.toString(request.spoofDistance == null
+                                    ? DEFAULT_SPOOF_DISTANCE : request.spoofDistance)
+                            : "",
+                    MEAN_ONCOMING_HEADWAY,
+                    runCount,
+                    evolutionSize,
+                    perturbationScale,
+                    switch (request.attackType) {
+                        case SPOOF -> "move_left_or_pass";
+                        case REMOVAL -> "oncoming_encounter";
+                        case NONE -> "none";
+                    }, EMERGENCY_LANE_Y, "rss_projected_one_tick"));
         }
     }
 
@@ -1612,6 +1953,19 @@ public final class CapSelSimulation {
                 writer.write("\n");
             }
         }
+    }
+
+    private static String controllerModeName(double mode) {
+        return switch ((int) mode) {
+            case 0 -> "FOLLOW";
+            case 1 -> "MOVE LEFT";
+            case 2 -> "PASS";
+            case 3 -> "MOVE RIGHT";
+            case 4 -> "ABORT";
+            case 5 -> "CRUISE";
+            case 6 -> "CRASH AVOIDANCE";
+            default -> "UNKNOWN";
+        };
     }
 
     private static String conditionLabel(AttackType type, double bearing) {
